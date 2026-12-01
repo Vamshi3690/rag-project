@@ -13,6 +13,19 @@ from typing import List, Dict, Any, Optional
 
 GENERATION_MODEL = "gemini-2.5-flash"
 
+
+def _error_detail(exc):
+    """Return a readable message for a failed Gemini call (HTTP body when available)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = ""
+        return f"Gemini API HTTP {exc.code}: {body[:800]}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"Gemini API network error: {exc.reason}"
+    return f"Gemini API error: {type(exc).__name__}: {exc}"
+
 SYSTEM_INSTRUCTION = """You are the Senior Technical Retail Scientist at Quirk & Quanta, an eccentric theoretical physics department store.
 Your mission is to provide accurate, peer-reviewed answers to customer and internal staff queries.
 
@@ -69,6 +82,7 @@ RETRIEVED PEER-REVIEWED EVIDENCE:
 Please generate a grounded answer strictly adhering to the System Instructions."""
 
     # Live Gemini API Generation
+    live_error = None
     if api_key:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{GENERATION_MODEL}:generateContent?key={api_key}"
@@ -93,11 +107,13 @@ Please generate a grounded answer strictly adhering to the System Instructions."
                         "citations": citations_map,
                         "mode": "live_gemini",
                         "model": GENERATION_MODEL,
-                        "latencyMs": latency_ms
+                        "latencyMs": latency_ms,
+                        "error": None
                     }
         except Exception as e:
-            # Fall back to deterministic reference synthesis
-            pass
+            # Fall back to deterministic reference synthesis, but never hide the cause.
+            live_error = _error_detail(e)
+            print(f"[generator] live Gemini generation failed, using offline synthesis -> {live_error}")
 
     # Offline Grounded Synthesis
     # Synthesizes from top 1-2 chunks
@@ -119,5 +135,6 @@ Please generate a grounded answer strictly adhering to the System Instructions."
         "citations": citations_map,
         "mode": "offline_reference",
         "model": "grounded_local_synthesizer",
-        "latencyMs": latency_ms
+        "latencyMs": latency_ms,
+        "error": live_error
     }

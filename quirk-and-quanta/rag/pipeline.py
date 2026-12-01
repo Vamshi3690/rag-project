@@ -159,6 +159,8 @@ class RAGPipeline:
                 "guardrailReason": guard_res["reason"],
                 "executionMode": "guardrail_intervention",
                 "generationModel": "guardrail_policy_enforcer",
+                "embeddingError": retrieval_result.get("embeddingError"),
+                "generationError": None,
                 "answer": guard_res["answer"],
                 "citations": [],
                 "evidence": evidence if not retrieval_only else [],
@@ -186,6 +188,7 @@ class RAGPipeline:
             retrieval_result["hardened"] = hardened
             retrieval_result["guardrailAction"] = "PASSED"
             retrieval_result["answer"] = None
+            retrieval_result["generationError"] = None
             retrieval_result["evidence"] = sanitized_evidence
             trace.complete("[Retrieval Only Request]", sanitized_evidence, "PASSED")
             self.tracer.record_trace(trace)
@@ -266,6 +269,8 @@ class RAGPipeline:
             "indirectInjectionDetected": guard_res.get("indirectInjectionDetected", False),
             "executionMode": gen_result["mode"],
             "generationModel": gen_result.get("model", "grounded_local_synthesizer"),
+            "embeddingError": retrieval_result.get("embeddingError"),
+            "generationError": gen_result.get("error"),
             "answer": gen_result["answer"],
             "citations": gen_result["citations"],
             "evidence": sanitized_evidence,

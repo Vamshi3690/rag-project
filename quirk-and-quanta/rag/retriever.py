@@ -42,6 +42,7 @@ class QuirkRetriever:
         self.hybrid_engine = HybridRetriever()
         self.query_cache: Dict[str, Any] = {}
         self.lock = threading.Lock()
+        self._embedding_error = threading.local()
         self._load_query_cache()
         # Eagerly warm default strategy cache to prevent race condition during concurrency
         self._load_strategy(default_strategy)
@@ -81,6 +82,14 @@ class QuirkRetriever:
                 bm25.build_index(chunks, strategy_name=strategy)
                 self.bm25_indices[strategy] = bm25
 
+    def _record_embedding_error(self, message: Optional[str]):
+        self._embedding_error.value = message
+
+    def pop_embedding_error(self) -> Optional[str]:
+        message = getattr(self._embedding_error, "value", None)
+        self._embedding_error.value = None
+        return message
+
     def embed_query(self, query_text: str, api_key: Optional[str] = None) -> tuple[List[float], str]:
         """
         Embeds a user query.
@@ -89,6 +98,7 @@ class QuirkRetriever:
         # Check precomputed golden questions cache first
         for item in self.query_cache.values():
             if item["question"].strip().lower() == query_text.strip().lower():
+                self._record_embedding_error(None)
                 return item["vector"], "cached_query_embedding"
 
         # If live API key is provided, use live Gemini API
@@ -96,9 +106,13 @@ class QuirkRetriever:
             try:
                 vectors = call_gemini_api_batch([query_text], api_key, task_type="RETRIEVAL_QUERY")
                 if vectors:
+                    self._record_embedding_error(None)
                     return vectors[0], "live_gemini_api"
-            except Exception:
-                pass  # Fall back to deterministic projection
+                self._record_embedding_error("Gemini embedding API returned no vectors")
+            except Exception as e:
+                message = str(e) or f"{type(e).__name__}: {e}"
+                self._record_embedding_error(message)
+                print(f"[retriever] live Gemini embedding failed, using offline projection -> {message}")
 
         # Offline deterministic projection
         return generate_offline_embedding(query_text, task_type="RETRIEVAL_QUERY"), "offline_projection"
@@ -190,6 +204,7 @@ class QuirkRetriever:
             "retrievalMethod": "vector",
             "topK": top_k,
             "embeddingMode": mode,
+            "embeddingError": self.pop_embedding_error(),
             "embeddingModel": "gemini-embedding-001",
             "dimensions": len(query_vec),
             "queryVectorNorm": round(q_norm, 6),
@@ -232,6 +247,7 @@ class QuirkRetriever:
             "retrievalMethod": "bm25",
             "topK": top_k,
             "embeddingMode": "none_lexical",
+            "embeddingError": None,
             "evidenceCount": len(evidence_list),
             "evidence": evidence_list,
             "latency": {
@@ -276,6 +292,7 @@ class QuirkRetriever:
             "retrievalMethod": "hybrid",
             "topK": top_k,
             "embeddingMode": vec_res["embeddingMode"],
+            "embeddingError": vec_res.get("embeddingError"),
             "embeddingModel": "gemini-embedding-001",
             "dimensions": vec_res.get("dimensions", 768),
             "queryVectorNorm": vec_res.get("queryVectorNorm", 1.0),

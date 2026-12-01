@@ -20,7 +20,9 @@ import json
 import hmac
 import http.server
 import socketserver
-from urllib.parse import urlparse
+import urllib.request
+import urllib.error
+from urllib.parse import urlparse, quote
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE_DIR = os.path.join(ROOT_DIR, "site")
@@ -40,6 +42,111 @@ pipeline = RAGPipeline(default_strategy="semantic")
 graph = get_graph()
 neo4j_adapter = get_neo4j_adapter()
 
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+DIAG_GENERATION_MODEL = "gemini-2.5-flash"
+DIAG_EMBEDDING_MODEL = "gemini-embedding-001"
+
+
+def _gemini_probe(url, payload, timeout=10):
+    """Minimal live Gemini call used by /api/rag/diag. Never raises."""
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return {"ok": True, "httpStatus": getattr(resp, "status", 200),
+                    "body": json.loads(resp.read().decode("utf-8"))}
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = ""
+        return {"ok": False, "httpStatus": e.code, "error": body[:900]}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+def _diag_gemini():
+    """Validate the configured GEMINI_API_KEY against both models the app uses."""
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    result = {
+        "key": {
+            "present": bool(api_key),
+            "length": len(api_key),
+            "startsWithAIza": api_key.startswith("AIza"),
+            "leadingOrTrailingWhitespace": bool(api_key) and api_key != api_key.strip(),
+            "surroundingQuotes": len(api_key) >= 2 and api_key[0] in ("'", '"') and api_key[-1] == api_key[0],
+        },
+        "envVarNames": sorted(
+            name for name in os.environ
+            if name.upper().startswith(("GEMINI", "GOOGLE", "NEO4J", "PRESENTER", "QUIRK"))
+        ),
+        "generation": None,
+        "embedding": None,
+    }
+
+    if not api_key:
+        result["ok"] = False
+        result["diagnosis"] = "GEMINI_API_KEY is not set in this deployment's environment."
+        return result
+
+    safe_key = quote(api_key, safe="")
+
+    gen = _gemini_probe(
+        f"{GEMINI_API_BASE}/{DIAG_GENERATION_MODEL}:generateContent?key={safe_key}",
+        {
+            "contents": [{"parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
+        },
+    )
+    if gen.get("ok"):
+        candidates = gen["body"].get("candidates", [])
+        blocked = gen["body"].get("promptFeedback", {}).get("blockReason")
+        text = ""
+        if candidates:
+            text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+        result["generation"] = {
+            "ok": True, "httpStatus": gen["httpStatus"], "model": DIAG_GENERATION_MODEL,
+            "candidates": len(candidates), "blockReason": blocked, "sample": text[:80],
+        }
+    else:
+        result["generation"] = {
+            "ok": False, "httpStatus": gen.get("httpStatus"),
+            "model": DIAG_GENERATION_MODEL, "error": gen.get("error"),
+        }
+
+    emb = _gemini_probe(
+        f"{GEMINI_API_BASE}/{DIAG_EMBEDDING_MODEL}:batchEmbedContents?key={safe_key}",
+        {"requests": [{
+            "model": f"models/{DIAG_EMBEDDING_MODEL}",
+            "content": {"parts": [{"text": "ping"}]},
+            "taskType": "RETRIEVAL_QUERY",
+            "outputDimensionality": 768,
+        }]},
+    )
+    if emb.get("ok"):
+        embeddings = emb["body"].get("embeddings", [])
+        result["embedding"] = {
+            "ok": True, "httpStatus": emb["httpStatus"], "model": DIAG_EMBEDDING_MODEL,
+            "count": len(embeddings),
+            "dimensions": len(embeddings[0].get("values", [])) if embeddings else 0,
+        }
+    else:
+        result["embedding"] = {
+            "ok": False, "httpStatus": emb.get("httpStatus"),
+            "model": DIAG_EMBEDDING_MODEL, "error": emb.get("error"),
+        }
+
+    result["ok"] = bool(result["generation"].get("ok") and result["embedding"].get("ok"))
+    if not result["ok"]:
+        first_error = (result["generation"].get("error") or result["embedding"].get("error") or "")
+        result["diagnosis"] = (
+            "The key is present but Gemini rejected the request: " + first_error.strip()[:500]
+        )
+    return result
+
 class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=SITE_DIR, **kwargs)
@@ -56,7 +163,7 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return os.path.join(real_site_dir, "__blocked_path_traversal__")
         return resolved
 
-    def _send_json(self, data, status=200):
+    def _send_json(self, data, status=200, no_store=False):
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -64,6 +171,8 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Presenter-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        if no_store:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.end_headers()
         self.wfile.write(body)
 
@@ -126,6 +235,10 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "embeddings": manifest.get("strategies", {}),
                 "totalChunks": manifest.get("totalChunksEmbedded", 0)
             })
+            return
+
+        elif path == "/api/rag/diag":
+            self._send_json(_diag_gemini(), no_store=True)
             return
 
         elif path == "/api/rag/traces":
