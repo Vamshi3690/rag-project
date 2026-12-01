@@ -46,7 +46,7 @@ def _short_model_name(name):
 
 
 def _model_rank(name):
-    """Preference order: newest flash first, then other flash, then pro, then the rest."""
+    """Preference order: stable 'latest' aliases, newest flash, other flash, pro, then the rest."""
     lowered = name.lower()
     version = 0.0
     for token in lowered.replace("-", " ").split():
@@ -55,7 +55,12 @@ def _model_rank(name):
             break
         except ValueError:
             continue
+    if "latest" in lowered:
+        version = 99.0
     family = 2 if "flash" in lowered else (1 if "pro" in lowered else 0)
+    # Lite variants are cheaper/faster but weaker: rank them below full models of the same family.
+    if "lite" in lowered:
+        family -= 0.5
     return (family, version)
 
 

@@ -72,7 +72,7 @@ def _gemini_probe(url, payload, timeout=10):
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def _diag_gemini():
+def _diag_gemini(requested_models=None):
     """Validate the configured GEMINI_API_KEY against both models the app uses."""
     api_key = os.environ.get("GEMINI_API_KEY", "")
     result = {
@@ -110,6 +110,7 @@ def _diag_gemini():
                 "contents": [{"parts": [{"text": "ping"}]}],
                 "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
             },
+            timeout=6,
         )
         if probe.get("ok"):
             candidates = probe["body"].get("candidates", [])
@@ -128,7 +129,17 @@ def _diag_gemini():
 
     attempts = []
     working = None
-    for model in generation_model_candidates(api_key, discovered=available_models)[:4]:
+    if requested_models:
+        candidates = []
+        for name in requested_models:
+            name = str(name).split("/")[-1].strip()
+            if name and name not in candidates:
+                candidates.append(name)
+        result["requestedModels"] = candidates
+    else:
+        candidates = generation_model_candidates(api_key, discovered=available_models)[:8]
+
+    for model in candidates:
         attempt = probe_generation(model)
         attempts.append(attempt)
         if attempt["ok"]:
@@ -275,7 +286,12 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         elif path == "/api/rag/diag":
-            self._send_json(_diag_gemini(), no_store=True)
+            from urllib.parse import parse_qs
+            diag_qs = parse_qs(parsed.query)
+            requested = []
+            for raw in diag_qs.get("model", []):
+                requested.extend(part for part in raw.split(",") if part.strip())
+            self._send_json(_diag_gemini(requested or None), no_store=True)
             return
 
         elif path == "/api/rag/traces":
