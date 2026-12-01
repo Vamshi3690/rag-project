@@ -11,7 +11,7 @@ import urllib.request
 import urllib.error
 from typing import List, Dict, Any, Optional
 
-GENERATION_MODEL = "gemini-2.5-flash"
+GENERATION_MODEL = os.environ.get("GEMINI_GENERATION_MODEL", "gemini-3.8-flash")
 
 
 def _error_detail(exc):

@@ -169,7 +169,7 @@ Every API response (`/api/rag/ask`, `/api/rag/retrieve`, `/api/rag/compare`, `/a
         "status": "COMPLETED",
         "source": "live_gemini",
         "durationMs": 10.0,
-        "details": "Model: gemini-2.5-flash (3 citations attached)"
+        "details": "Model: gemini-3.8-flash (3 citations attached)"
       }
     ]
   }

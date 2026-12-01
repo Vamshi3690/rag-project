@@ -35,7 +35,7 @@ sequenceDiagram
     else Full RAG Generation
         Pipe->>Gen: generate_grounded_answer(query, evidence, role)
         alt Live API Key Available
-            Gen->>Gemini: POST /models/gemini-2.5-flash:generateContent
+            Gen->>Gemini: POST /models/gemini-3.8-flash:generateContent
             Gemini-->>Gen: Grounded text response
         else Offline Reference Mode
             Gen->>Gen: Grounded synthesis from top evidence chunks

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 Quirk & Quanta - Unified Storefront & RAG API Server
 Zero external dependencies (uses standard library http.server).
@@ -34,6 +34,7 @@ if ROOT_DIR not in sys.path:
     sys.path.append(ROOT_DIR)
 
 from rag.pipeline import RAGPipeline
+from rag.generator import GENERATION_MODEL
 from rag.graph_local import get_graph
 from rag.graph_neo4j import get_neo4j_adapter
 from rag.auth import create_signed_token, resolve_effective_role, check_resource_access, verify_token
@@ -43,7 +44,6 @@ graph = get_graph()
 neo4j_adapter = get_neo4j_adapter()
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-DIAG_GENERATION_MODEL = "gemini-2.5-flash"
 DIAG_EMBEDDING_MODEL = "gemini-embedding-001"
 
 
@@ -95,7 +95,7 @@ def _diag_gemini():
     safe_key = quote(api_key, safe="")
 
     gen = _gemini_probe(
-        f"{GEMINI_API_BASE}/{DIAG_GENERATION_MODEL}:generateContent?key={safe_key}",
+        f"{GEMINI_API_BASE}/{GENERATION_MODEL}:generateContent?key={safe_key}",
         {
             "contents": [{"parts": [{"text": "ping"}]}],
             "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
@@ -108,13 +108,13 @@ def _diag_gemini():
         if candidates:
             text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
         result["generation"] = {
-            "ok": True, "httpStatus": gen["httpStatus"], "model": DIAG_GENERATION_MODEL,
+            "ok": True, "httpStatus": gen["httpStatus"], "model": GENERATION_MODEL,
             "candidates": len(candidates), "blockReason": blocked, "sample": text[:80],
         }
     else:
         result["generation"] = {
             "ok": False, "httpStatus": gen.get("httpStatus"),
-            "model": DIAG_GENERATION_MODEL, "error": gen.get("error"),
+            "model": GENERATION_MODEL, "error": gen.get("error"),
         }
 
     emb = _gemini_probe(
@@ -207,7 +207,7 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "service": "quirk-quanta-rag",
                 "embeddingModel": "gemini-embedding-001",
                 "vectorDimensions": 768,
-                "generationModel": "gemini-2.5-flash",
+                "generationModel": GENERATION_MODEL,
                 "hasGeminiKey": bool(api_key),
                 "activeMode": "live_gemini" if bool(api_key) else "offline_reference",
                 "featureFlags": {

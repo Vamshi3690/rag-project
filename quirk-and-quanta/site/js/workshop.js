@@ -503,7 +503,7 @@ async function checkBackendStatus() {
 
       if (genModePill) {
         if (data.hasGeminiKey) {
-          genModePill.textContent = 'Live gemini-2.5-flash Generation';
+          genModePill.textContent = 'Live gemini-3.8-flash Generation';
           genModePill.className = 'badge badge-success';
         } else {
           genModePill.textContent = 'Offline Grounded Reference Synthesizer';
