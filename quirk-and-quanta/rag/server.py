@@ -80,6 +80,11 @@ def _diag_gemini(requested_models=None):
             "present": bool(api_key),
             "length": len(api_key),
             "startsWithAIza": api_key.startswith("AIza"),
+            "formatHint": (
+                "legacy AIza key" if api_key.startswith("AIza")
+                else "current AQ. key format" if api_key.startswith("AQ.")
+                else "unrecognized key format" if api_key else "missing"
+            ),
             "leadingOrTrailingWhitespace": bool(api_key) and api_key != api_key.strip(),
             "surroundingQuotes": len(api_key) >= 2 and api_key[0] in ("'", '"') and api_key[-1] == api_key[0],
         },
