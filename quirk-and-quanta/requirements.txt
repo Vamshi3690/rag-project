@@ -1,0 +1,2 @@
+# Quirk & Quanta has zero third-party runtime dependencies.
+# This file only tells Vercel to install the Python runtime for api/index.py.
