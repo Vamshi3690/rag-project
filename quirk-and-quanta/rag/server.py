@@ -256,6 +256,13 @@ class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "embeddingModel": "gemini-embedding-001",
                 "vectorDimensions": 768,
                 "generationModel": GENERATION_MODEL,
+                "documentEmbeddingsLive": bool(manifest.get("liveApiMode", False)),
+                "embeddingIndexGeneratedAt": manifest.get("generatedAt"),
+                "embeddingNote": (
+                    None if manifest.get("liveApiMode")
+                    else "Document vectors are offline projections; query vectors use the same projection. "
+                         "Run 'python scripts/generate_embeddings.py --live' to enable live semantic search."
+                ),
                 "hasGeminiKey": bool(api_key),
                 "activeMode": "live_gemini" if bool(api_key) else "offline_reference",
                 "featureFlags": {

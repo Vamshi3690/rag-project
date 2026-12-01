@@ -43,9 +43,24 @@ class QuirkRetriever:
         self.query_cache: Dict[str, Any] = {}
         self.lock = threading.Lock()
         self._embedding_error = threading.local()
+        self._embedding_note = threading.local()
+        self.manifest = self._load_manifest()
+        # Query vectors must live in the same space as the stored document vectors.
+        # The prebuilt corpus ships offline projections unless regenerated with a live key.
+        self.document_embeddings_are_live = bool(self.manifest.get("liveApiMode"))
         self._load_query_cache()
         # Eagerly warm default strategy cache to prevent race condition during concurrency
         self._load_strategy(default_strategy)
+
+    def _load_manifest(self):
+        path = os.path.join(EMBEDDINGS_DIR, "embeddings_manifest.json")
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
 
     def _load_query_cache(self):
         cache_path = os.path.join(EMBEDDINGS_DIR, "query_embeddings_cache.json")
@@ -90,16 +105,40 @@ class QuirkRetriever:
         self._embedding_error.value = None
         return message
 
+    def _record_embedding_note(self, message: Optional[str]):
+        self._embedding_note.value = message
+
+    def pop_embedding_note(self) -> Optional[str]:
+        message = getattr(self._embedding_note, "value", None)
+        self._embedding_note.value = None
+        return message
+
     def embed_query(self, query_text: str, api_key: Optional[str] = None) -> tuple[List[float], str]:
         """
         Embeds a user query.
         Returns (vector, execution_mode).
+
+        Live Gemini query embeddings are only used when the stored document
+        embeddings were also built with the live API. Mixing a live query vector
+        with offline document vectors puts the two in unrelated spaces, which makes
+        cosine similarity meaningless.
         """
         # Check precomputed golden questions cache first
         for item in self.query_cache.values():
             if item["question"].strip().lower() == query_text.strip().lower():
                 self._record_embedding_error(None)
+                self._record_embedding_note(None)
                 return item["vector"], "cached_query_embedding"
+
+        if api_key and not self.document_embeddings_are_live:
+            self._record_embedding_error(None)
+            self._record_embedding_note(
+                "Stored document embeddings were generated offline "
+                "(manifest liveApiMode=false), so the query is projected offline too. "
+                "Run 'python scripts/generate_embeddings.py --live' with a valid "
+                "GEMINI_API_KEY to enable live semantic search."
+            )
+            return generate_offline_embedding(query_text, task_type="RETRIEVAL_QUERY"), "offline_projection_compatible"
 
         # If live API key is provided, use live Gemini API
         if api_key:
@@ -107,6 +146,7 @@ class QuirkRetriever:
                 vectors = call_gemini_api_batch([query_text], api_key, task_type="RETRIEVAL_QUERY")
                 if vectors:
                     self._record_embedding_error(None)
+                    self._record_embedding_note(None)
                     return vectors[0], "live_gemini_api"
                 self._record_embedding_error("Gemini embedding API returned no vectors")
             except Exception as e:
@@ -205,6 +245,7 @@ class QuirkRetriever:
             "topK": top_k,
             "embeddingMode": mode,
             "embeddingError": self.pop_embedding_error(),
+            "embeddingNote": self.pop_embedding_note(),
             "embeddingModel": "gemini-embedding-001",
             "dimensions": len(query_vec),
             "queryVectorNorm": round(q_norm, 6),
@@ -248,6 +289,7 @@ class QuirkRetriever:
             "topK": top_k,
             "embeddingMode": "none_lexical",
             "embeddingError": None,
+            "embeddingNote": None,
             "evidenceCount": len(evidence_list),
             "evidence": evidence_list,
             "latency": {
@@ -293,6 +335,7 @@ class QuirkRetriever:
             "topK": top_k,
             "embeddingMode": vec_res["embeddingMode"],
             "embeddingError": vec_res.get("embeddingError"),
+            "embeddingNote": vec_res.get("embeddingNote"),
             "embeddingModel": "gemini-embedding-001",
             "dimensions": vec_res.get("dimensions", 768),
             "queryVectorNorm": vec_res.get("queryVectorNorm", 1.0),

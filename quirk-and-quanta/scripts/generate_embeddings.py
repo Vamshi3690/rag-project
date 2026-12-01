@@ -115,7 +115,7 @@ def call_gemini_api_batch(texts, api_key, task_type="RETRIEVAL_DOCUMENT"):
 # -----------------------------------------------------------------
 # Main Generator
 # -----------------------------------------------------------------
-def generate_all_embeddings(live_mode=False):
+def generate_all_embeddings(live_mode=False, strict_live=False):
     print("=" * 60)
     print("QUIRK & QUANTA - EMBEDDING VECTOR GENERATION (v1)")
     print("=" * 60)
@@ -123,6 +123,8 @@ def generate_all_embeddings(live_mode=False):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if live_mode and not api_key:
         print("[WARNING] --live requested but GEMINI_API_KEY is not set.")
+        if strict_live:
+            raise SystemExit("--strict-live set and GEMINI_API_KEY is missing.")
         print("Falling back to deterministic offline embedding mode.")
         live_mode = False
 
@@ -136,6 +138,7 @@ def generate_all_embeddings(live_mode=False):
     # Load chunk files
     strategies = ["semantic", "fixed", "sliding"]
     total_chunks_processed = 0
+    fallback_batches = 0
 
     manifest_records = {}
 
@@ -157,6 +160,12 @@ def generate_all_embeddings(live_mode=False):
                     vectors = call_gemini_api_batch(texts, api_key, task_type="RETRIEVAL_DOCUMENT")
                 except Exception as e:
                     print(f"  [API Error] {e}. Falling back to offline generation for batch.")
+                    if strict_live:
+                        raise SystemExit(
+                            "Aborting: --strict-live was requested but a batch failed. "
+                            "Mixing live and offline vectors makes cosine similarity meaningless."
+                        )
+                    fallback_batches += 1
                     vectors = [generate_offline_embedding(t, "RETRIEVAL_DOCUMENT") for t in texts]
             else:
                 vectors = [generate_offline_embedding(t, "RETRIEVAL_DOCUMENT") for t in texts]
@@ -206,6 +215,9 @@ def generate_all_embeddings(live_mode=False):
                 q_vectors = call_gemini_api_batch(q_texts, api_key, task_type="RETRIEVAL_QUERY")
             except Exception as e:
                 print(f"  [Query API Error] {e}. Using offline generator.")
+                if strict_live:
+                    raise SystemExit("Aborting: --strict-live requested but the query batch failed.")
+                fallback_batches += 1
                 q_vectors = [generate_offline_embedding(q, "RETRIEVAL_QUERY") for q in q_texts]
         else:
             q_vectors = [generate_offline_embedding(q, "RETRIEVAL_QUERY") for q in q_texts]
@@ -235,7 +247,8 @@ def generate_all_embeddings(live_mode=False):
         "vectorDimensions": DIMENSIONS,
         "corpusVersion": "1.0.0",
         "generatedAt": datetime.utcnow().isoformat() + "Z",
-        "liveApiMode": live_mode,
+        "liveApiMode": live_mode and fallback_batches == 0,
+        "offlineFallbackBatches": fallback_batches,
         "taskTypes": {
             "documentEmbedding": "RETRIEVAL_DOCUMENT",
             "queryEmbedding": "RETRIEVAL_QUERY"
@@ -254,4 +267,4 @@ def generate_all_embeddings(live_mode=False):
 
 if __name__ == "__main__":
     is_live = "--live" in sys.argv
-    generate_all_embeddings(live_mode=is_live)
+    generate_all_embeddings(live_mode=is_live, strict_live="--strict-live" in sys.argv)
