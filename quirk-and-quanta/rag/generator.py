@@ -14,6 +14,10 @@ from typing import List, Dict, Any, Optional
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GENERATION_MODEL = os.environ.get("GEMINI_GENERATION_MODEL", "gemini-3.8-flash")
 
+# Tried in order after the primary. Lite models are not always the strongest, but
+# they stay available when the full "flash" tier is capacity-saturated (HTTP 503).
+DEFAULT_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+
 # Transient failures that are worth retrying on the same model.
 RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 # Gemini models that cannot generate text - never worth trying.
@@ -21,6 +25,28 @@ NON_GENERATION_MARKERS = ("embedding", "imagen", "veo", "tts", "aqa", "image")
 
 _MODEL_LIST_CACHE = {"at": 0.0, "models": []}
 _MODEL_LIST_TTL = 600.0  # seconds
+
+# model name -> unix timestamp until which we do not bother retrying it
+_MODEL_COOLDOWN = {}
+_COOLDOWN_SECONDS = {
+    404: 1800,  # retired / not enabled for this key
+    429: 120,   # quota exhausted
+    500: 45,
+    502: 45,
+    503: 45,    # capacity spike
+    504: 45,
+}
+
+
+def _in_cooldown(model, now=None):
+    until = _MODEL_COOLDOWN.get(model, 0)
+    return until > (now if now is not None else time.time())
+
+
+def _mark_cooldown(model, status):
+    seconds = _COOLDOWN_SECONDS.get(status)
+    if seconds:
+        _MODEL_COOLDOWN[model] = time.time() + seconds
 
 
 def _error_detail(exc):
@@ -102,6 +128,8 @@ def generation_model_candidates(api_key, discovered=None):
     """
     Ordered list of models to try: configured primary, configured fallbacks,
     then whatever the API advertises for this key.
+    Models that recently failed (overloaded/quota/retired) are moved to the back
+    so a healthy fallback becomes the fast path.
     """
     candidates = []
 
@@ -111,11 +139,14 @@ def generation_model_candidates(api_key, discovered=None):
             candidates.append(name)
 
     add(GENERATION_MODEL)
-    for extra in os.environ.get("GEMINI_GENERATION_FALLBACKS", "").split(","):
+    for extra in os.environ.get("GEMINI_GENERATION_FALLBACKS", DEFAULT_FALLBACK_MODELS).split(","):
         add(extra)
     for name in discovered or []:
         add(name)
-    return candidates
+
+    healthy = [name for name in candidates if not _in_cooldown(name)]
+    cooling = [name for name in candidates if _in_cooldown(name)]
+    return healthy + cooling
 
 
 def _call_generate_content(model, api_key, payload, timeout=20):
@@ -199,30 +230,40 @@ Please generate a grounded answer strictly adhering to the System Instructions."
         deadline = start_time + 45.0  # stay inside the platform function limit
         discovered = None
         attempted = []
-        candidates = generation_model_candidates(api_key, discovered=discovered)
+        transient_hit = False
 
-        for model in candidates:
-            if time.perf_counter() > deadline:
-                live_error = live_error or "Gemini generation timed out after retrying"
-                break
+        def try_model(model, payload):
+            """One generateContent call. Returns (answer_text or None, error_detail or None, status)."""
+            try:
+                data = _call_generate_content(model, api_key, payload)
+            except Exception as e:
+                return None, _error_detail(e), _error_status(e)
+            candidates_out = data.get("candidates", [])
+            answer_text = ""
+            if candidates_out:
+                answer_text = candidates_out[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+            if not answer_text:
+                blocked = data.get("promptFeedback", {}).get("blockReason")
+                return None, f"Gemini model {model} returned no text (blockReason={blocked})", None
+            return answer_text, None, None
 
-            for attempt in range(2):
+        candidates = generation_model_candidates(api_key)
+
+        # Pass 1 tries every model once; pass 2 re-tries transient failures (overload spikes).
+        for sweep in range(2):
+            for model in list(candidates):
                 if time.perf_counter() > deadline:
+                    live_error = live_error or "Gemini generation timed out after trying multiple models"
                     break
-                attempt_start = time.perf_counter()
-                try:
-                    data = _call_generate_content(model, api_key, payload)
-                    candidates_out = data.get("candidates", [])
-                    answer_text = ""
-                    if candidates_out:
-                        answer_text = candidates_out[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                    if not answer_text:
-                        blocked = data.get("promptFeedback", {}).get("blockReason")
-                        live_error = f"Gemini model {model} returned no text (blockReason={blocked})"
-                        print(f"[generator] {live_error}")
-                        break
 
+                answer_text, error, status = try_model(model, payload)
+                if model not in attempted:
+                    attempted.append(model)
+
+                if answer_text:
                     latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    if model != GENERATION_MODEL:
+                        print(f"[generator] primary {GENERATION_MODEL} unavailable; served by fallback {model}")
                     return {
                         "answer": answer_text.strip(),
                         "citations": citations_map,
@@ -230,38 +271,29 @@ Please generate a grounded answer strictly adhering to the System Instructions."
                         "model": model,
                         "latencyMs": latency_ms,
                         "error": None,
-                        "attemptedModels": attempted if model in attempted else attempted + [model]
+                        "attemptedModels": attempted
                     }
-                except Exception as e:
-                    status = _error_status(e)
-                    detail = _error_detail(e)
-                    live_error = detail
-                    if model not in attempted:
-                        attempted.append(model)
-                    print(f"[generator] {model} attempt {attempt + 1} failed -> {detail}")
 
-                    # Stale/retired model: discover what this key can actually use, once.
-                    if status == 404 and discovered is None:
-                        discovered = list_generation_models(api_key, force=True)
-                        for extra in generation_model_candidates(api_key, discovered=discovered):
-                            if extra not in candidates:
-                                candidates.append(extra)
-                        live_error = (
-                            f"Configured model '{model}' is not available to this API key. "
-                            f"Available generation models: {', '.join(discovered) or 'none'}."
-                        )
-                        break
+                live_error = error
+                print(f"[generator] {model} failed -> {error}")
+                _mark_cooldown(model, status)
+                transient_hit = transient_hit or status in RETRYABLE_HTTP_STATUS
 
-                    # Transient overload/quota: brief backoff, then try once more.
-                    if status in RETRYABLE_HTTP_STATUS and attempt == 0:
-                        pause = 0.6 + round((time.perf_counter() - attempt_start) * 0.1, 2)
-                        if time.perf_counter() + pause < deadline:
-                            time.sleep(pause)
-                            continue
-                        break
+                # Stale/retired model: discover what this key can actually use, once.
+                if status == 404 and discovered is None:
+                    discovered = list_generation_models(api_key, force=True)
+                    for extra in generation_model_candidates(api_key, discovered=discovered):
+                        if extra not in candidates:
+                            candidates.append(extra)
+                    live_error = (
+                        f"Configured model '{model}' is not available to this API key. "
+                        f"Available generation models: {', '.join(discovered) or 'none'}."
+                    )
 
-                    # Anything else (bad key, quota exhausted, bad request): move on.
-                    break
+            if not transient_hit or time.perf_counter() > deadline:
+                break
+            # Brief pause before the second sweep, then try the whole chain again.
+            time.sleep(0.8)
 
         if live_error:
             print(f"[generator] live Gemini generation failed, using offline synthesis -> {live_error}")
