@@ -18,6 +18,12 @@ from collections import deque
 PRICE_INPUT_PER_1M = 0.075
 PRICE_OUTPUT_PER_1M = 0.30
 
+# Keep trace metadata aligned with whatever generation model is actually configured.
+GENERATION_MODEL_ID = os.environ.get("GEMINI_GENERATION_MODEL", "gemini-3.8-flash")
+PRICING_LABEL = (
+    f"{GENERATION_MODEL_ID} (est. ${PRICE_INPUT_PER_1M}/1M in, ${PRICE_OUTPUT_PER_1M}/1M out)"
+)
+
 def estimate_tokens(text: str) -> int:
     """
     Estimates token count using standard ~4 chars per token heuristic.
@@ -29,7 +35,7 @@ def estimate_tokens(text: str) -> int:
 
 def calculate_cost_usd(input_tokens: int, output_tokens: int) -> float:
     """
-    Calculates estimated API cost based on Gemini 2.5 Flash pricing.
+    Calculates estimated API cost using the configured rate card above.
     """
     input_cost = (input_tokens / 1_000_000.0) * PRICE_INPUT_PER_1M
     output_cost = (output_tokens / 1_000_000.0) * PRICE_OUTPUT_PER_1M
@@ -101,9 +107,9 @@ class RequestTrace:
                 "totalTokens": self.input_tokens + self.output_tokens
             },
             "estimatedCostUsd": self.cost_usd,
-            "pricingModel": "gemini-2.5-flash ($0.075/1M in, $0.30/1M out)",
+            "pricingModel": PRICING_LABEL,
             "pricingVersion": "2026-11-published",
-            "modelId": "gemini-2.5-flash"
+            "modelId": GENERATION_MODEL_ID
         }
 
 class TraceCollector:
@@ -153,7 +159,7 @@ class TraceCollector:
                 "totalTokensTracked": self.total_tokens,
                 "totalCostUsd": self.total_cost_usd,
                 "tracesInMemory": len(self.traces),
-                "pricingModel": "gemini-2.5-flash ($0.075/1M in, $0.30/1M out)"
+                "pricingModel": PRICING_LABEL
             }
 
     def simulate_cost_spike(self, iterations: int = 40) -> Dict[str, Any]:

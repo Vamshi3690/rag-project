@@ -34,7 +34,11 @@ if ROOT_DIR not in sys.path:
     sys.path.append(ROOT_DIR)
 
 from rag.pipeline import RAGPipeline
-from rag.generator import GENERATION_MODEL
+from rag.generator import (
+    GENERATION_MODEL,
+    list_generation_models,
+    generation_model_candidates,
+)
 from rag.graph_local import get_graph
 from rag.graph_neo4j import get_neo4j_adapter
 from rag.auth import create_signed_token, resolve_effective_role, check_resource_access, verify_token
@@ -94,28 +98,49 @@ def _diag_gemini():
 
     safe_key = quote(api_key, safe="")
 
-    gen = _gemini_probe(
-        f"{GEMINI_API_BASE}/{GENERATION_MODEL}:generateContent?key={safe_key}",
-        {
-            "contents": [{"parts": [{"text": "ping"}]}],
-            "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
-        },
-    )
-    if gen.get("ok"):
-        candidates = gen["body"].get("candidates", [])
-        blocked = gen["body"].get("promptFeedback", {}).get("blockReason")
-        text = ""
-        if candidates:
-            text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-        result["generation"] = {
-            "ok": True, "httpStatus": gen["httpStatus"], "model": GENERATION_MODEL,
-            "candidates": len(candidates), "blockReason": blocked, "sample": text[:80],
+    # Which generation models does this key actually have access to?
+    available_models = list_generation_models(api_key, force=True)
+    result["availableGenerationModels"] = available_models
+    result["configuredGenerationModel"] = GENERATION_MODEL
+
+    def probe_generation(model):
+        probe = _gemini_probe(
+            f"{GEMINI_API_BASE}/{model}:generateContent?key={safe_key}",
+            {
+                "contents": [{"parts": [{"text": "ping"}]}],
+                "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
+            },
+        )
+        if probe.get("ok"):
+            candidates = probe["body"].get("candidates", [])
+            blocked = probe["body"].get("promptFeedback", {}).get("blockReason")
+            text = ""
+            if candidates:
+                text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+            return {
+                "ok": True, "httpStatus": probe["httpStatus"], "model": model,
+                "candidates": len(candidates), "blockReason": blocked, "sample": text[:80],
+            }
+        return {
+            "ok": False, "httpStatus": probe.get("httpStatus"),
+            "model": model, "error": probe.get("error"),
         }
-    else:
-        result["generation"] = {
-            "ok": False, "httpStatus": gen.get("httpStatus"),
-            "model": GENERATION_MODEL, "error": gen.get("error"),
-        }
+
+    attempts = []
+    working = None
+    for model in generation_model_candidates(api_key, discovered=available_models)[:4]:
+        attempt = probe_generation(model)
+        attempts.append(attempt)
+        if attempt["ok"]:
+            working = attempt
+            break
+
+    result["generationAttempts"] = attempts
+    result["generation"] = working or attempts[-1] if attempts else {
+        "ok": False, "model": GENERATION_MODEL, "error": "no candidate models available"
+    }
+    if working:
+        result["recommendedModel"] = working["model"]
 
     emb = _gemini_probe(
         f"{GEMINI_API_BASE}/{DIAG_EMBEDDING_MODEL}:batchEmbedContents?key={safe_key}",
@@ -141,10 +166,22 @@ def _diag_gemini():
 
     result["ok"] = bool(result["generation"].get("ok") and result["embedding"].get("ok"))
     if not result["ok"]:
-        first_error = (result["generation"].get("error") or result["embedding"].get("error") or "")
-        result["diagnosis"] = (
-            "The key is present but Gemini rejected the request: " + first_error.strip()[:500]
-        )
+        if result["generation"].get("ok"):
+            result["diagnosis"] = (
+                "Generation works, but the embedding call failed: "
+                + (result["embedding"].get("error") or "").strip()[:500]
+            )
+        elif result["embedding"].get("ok"):
+            result["diagnosis"] = (
+                "The key is valid (embeddings succeeded) but every generation model failed. "
+                f"Tried: {', '.join(result.get('generationAttempts') and [a['model'] for a in result['generationAttempts']] or [])}. "
+                + (result["generation"].get("error") or "").strip()[:500]
+            )
+        else:
+            first_error = (result["generation"].get("error") or result["embedding"].get("error") or "")
+            result["diagnosis"] = (
+                "The key is present but Gemini rejected the request: " + first_error.strip()[:500]
+            )
     return result
 
 class QuirkHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
